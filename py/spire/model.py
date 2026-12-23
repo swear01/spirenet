@@ -1059,6 +1059,11 @@ class SpireNet(nn.Module):
             bans = batch["history"][:, -CYCLE_BAN_SLOTS:]
             action_ids = torch.arange(1, A + 1, device=act_mask.device)
             only = bans[:, :1]
+            # A negative last slot -(bitmask) names the seats that may not act (spire.partners). The third relation of
+            # an action row is its SEATS token, tokens [2, 2 + n_seats).
+            barred = (-bans[:, -1:]).clamp(min=0).long()
+            seat = (R[a0:N, 2] % T - 2).clamp(0, 3).long().view(B, A)
+            act_mask = act_mask & ((barred >> seat) & 1 == 0)
             if self.rules_mode != "mask":
                 return self._rules_policy(a, act_mask, action_ids, bans, h[:, 0], B, A), h, c
             act_mask = (act_mask & ~(action_ids[None, :, None] == bans[:, None, :]).any(2)

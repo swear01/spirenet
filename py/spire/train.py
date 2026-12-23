@@ -92,6 +92,7 @@ from .critic import CriticConfig, carries_hidden, training_reset_flags
 from .model import PRESETS, ModelConfig, SpireNet, model_config_dict
 from .pipes import new_mux
 from .plans import PlanLibrary, merge_plan_reports
+from .partners import PartnerConfig, merge_partner_reports
 from .random_ban import RandomBanConfig, merge_random_ban_reports
 from .replica import normalize_replica_devices
 from .rewards import RewardConfig, RoomIds
@@ -343,6 +344,8 @@ class TrainConfig:
     hard_case: HardCaseConfig = field(default_factory=HardCaseConfig)
     # per-episode random card ban (spire.random_ban): default OFF (omitted from config_dict).
     random_ban: RandomBanConfig = field(default_factory=RandomBanConfig)
+    # independent teammates and slips (spire.partners): default OFF (omitted from config_dict).
+    partners: PartnerConfig = field(default_factory=PartnerConfig)
     # live sampling weights: the supervisor re-reads this JSON file ({"lineups": [[name, w], ...], "ascensions":
     # [[asc, w], ...]}; relative paths are inside the run directory) every sampling_poll_s, validates it, logs the
     # change and publishes it to the actors (sampling.active.json); an invalid file is rejected and logged
@@ -429,6 +432,7 @@ def load_config(path: str | Path, **overrides: Any) -> TrainConfig:
     check_plans(cfg)
     check_hard_case(cfg)
     check_random_ban(cfg)
+    check_partners(cfg)
     check_potion_exploration(cfg)
     return cfg
 
@@ -760,6 +764,36 @@ def check_random_ban(cfg: TrainConfig) -> None:
 
 
 
+def check_partners(cfg: TrainConfig) -> None:
+    """Start-up asserts for independent teammates and slips (:mod:`spire.partners`)."""
+    if not cfg.partners.on:
+        return
+    assert cfg.tokenizer.cycle_ban and not cfg.tokenizer.public_history, \
+        "partners need tokenizer.cycle_ban = true and tokenizer.public_history = false"
+    assert not (cfg.practice.enabled or cfg.hard_case.on or cfg.constructed.enabled or cfg.ppo.taste.on
+                or cfg.ppo.plans.on), "partners exclude practice, hard_case, constructed, taste and plans"
+    for path in cfg.partners.checkpoints:
+        assert Path(path).is_file(), f"partners: no checkpoint {path!r}"
+        extra = torch.load(path, map_location="cpu", weights_only=True, mmap=True).get("extra")
+        assert extra, f"partners: {path!r} is not a training checkpoint (published weights have no model description)"
+        assert build(TokenizerConfig, extra["tokenizer"]) == cfg.tokenizer, \
+            f"partners: the tokenizer of {path!r} differs from the run's"
+
+
+def partner_policies(cfg: TrainConfig, tok: Tokenizer, device: torch.device, slot: int, incarnation: int, *,
+                     vocab_path: str | Path | None = None, catalog_path: str | Path | None = None
+                     ) -> dict[str, TorchPolicy]:
+    """A frozen policy per checkpoint partner. It must read the samples the run's tokenizer writes."""
+    from .evalpanel import load_policy_net  # evalpanel imports this module
+    out = {}
+    for k, path in enumerate(cfg.partners.checkpoints):
+        net, ptok, _, _ = load_policy_net(path, device=str(device), vocab_path=vocab_path, catalog_path=catalog_path)
+        assert ptok.config == tok.config, f"partner {path}: its tokenizer differs from the run's"
+        out[path] = TorchPolicy(net, tok, mode="sample", use_graphs=cfg.actor.use_graphs,
+                                seed=hash((cfg.partners.seed, cfg.seed, cfg.run_start, slot, incarnation, k)) & 0x7FFFFFFF)
+    return out
+
+
 def config_dict(cfg: TrainConfig) -> dict[str, Any]:
     d: dict[str, Any] = json.loads(json.dumps(asdict(cfg)))
     if not cfg.practice.enabled:  # a run without practice has the config.json it had before practice existed
@@ -817,6 +851,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["hard_case"]["fork_actor_p_hard"]
     if not cfg.random_ban.on:
         del d["random_ban"]
+    if not cfg.partners.on:
+        del d["partners"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4
         del d["model"]["critic"]
     if cfg.model.value_bins == 0:
@@ -1389,7 +1425,10 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                       hard_case_seed=(cfg.hard_case.seed, cfg.seed, cfg.run_start, slot, incarnation),
                       hard_case_exclude=excluded_seeds,
                       random_ban=cfg.random_ban if cfg.random_ban.on else None,
-                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation))
+                      random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      partners=cfg.partners if cfg.partners.on else None,
+                      partner_seed=(cfg.partners.seed, cfg.seed, cfg.run_start, slot, incarnation),
+                      partner_policies=partner_policies(cfg, tok, device, slot, incarnation))
         t_check = [0.0]
 
         def should_stop() -> bool:
@@ -2235,6 +2274,7 @@ class Aggregator:
             **({"taste": self.taste.summary()} if self.taste is not None else {}),
             **({"plans": merge_plan_reports(reps, self.plans_totals)} if self.cfg.ppo.plans.on else {}),
             **({"random_ban": merge_random_ban_reports(reps, self.random_ban_totals)} if self.cfg.random_ban.on else {}),
+            **({"partners": merge_partner_reports(reps)} if self.cfg.partners.on else {}),
             **({"hard_case": self.hard_case.emit(reps)} if self.hard_case is not None else {}),
             **({"removal": self.removal_summary()} if self.removal is not None else {}), **practice, **constructed,
             **(rules_train_fields(reps) if self.cfg.tokenizer.rules_mode == "free" else {}),
@@ -2342,6 +2382,7 @@ class Supervisor:
         plan_lib = check_plans(cfg)
         check_hard_case(cfg)
         check_random_ban(cfg)
+        check_partners(cfg)
         check_potion_exploration(cfg)
         self.cfg = cfg
         self.resume = resume

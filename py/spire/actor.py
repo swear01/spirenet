@@ -56,6 +56,7 @@ import numpy as np
 import torch
 
 from .advice import NO_JUDGE, Advisor
+from .partners import PartnerConfig, Partners
 from .plans import PlanAdvisor, PlanConfig, PlanLibrary, PlannedEpisodeRecord, PlanStats, pack_plan_cond
 from .random_ban import MAX_RANDOM_BAN_CARDS, RandomBanConfig, RandomBanSampler, RandomBanStats, pack_ban_cards
 from .distributions import (
@@ -1085,6 +1086,7 @@ class _Env:
     plan_pivot_eval: bool = False  # True while evaluating V(s_pivot, old_plan) before truncating pre-pivot segment
     random_ban_cards: frozenset[int] = frozenset()  # per-episode random card bans (spire.random_ban)
     random_ban_vec: np.ndarray | None = None  # sorted int16[MAX_RANDOM_BAN_CARDS] (when random_ban_cards non-empty)
+    seat_players: tuple[str, ...] = ()  # who plays each seat (spire.partners; "" = the learner, () = all learner)
     # hard-case loss replay, mid-run loss-fork & rare-state won-fork (spire.hard_case; empty/None when off)
     hc_source: str = ""  # "normal" | "hard_seed" | "hard_fork" | "rare_fork" ("" when hard_case is off)
     hc_capture: "_HcForkOp | None" = None  # in-flight depth-1 snapshot capture CmdFork on a normal parent
@@ -1129,6 +1131,10 @@ class _Batch:
     finished: int = 0  # groups finished so far (they finish in launch order)
     kind: int = 0  # _PLAIN, _CHILDREN (practice children) or _SCOUTS (practice v1.1)
     crit: np.ndarray | None = None  # (frames, 2 + K) CRIT rows in batch order (a critic actor; scouts: no hidden rows)
+    # spire.partners: who acts at each frame ("" = the learner, None = unrestricted and not trained), and the
+    # checkpoint partners' inference: per group [(frame rows, policy, handle)]
+    movers: list[str | None] | None = None
+    partner_groups: list[list[tuple[list[int], Any, Any]]] | None = None
 
 
 _PLAIN, _CHILDREN, _SCOUTS = 0, 1, 2
@@ -1397,6 +1403,8 @@ class Actor:
                  hard_case: HardCaseConfig | None = None, hard_case_seed: int | Sequence[int] = 0,
                  hard_case_exclude: frozenset[str] | None = None,
                  random_ban: RandomBanConfig | None = None, random_ban_seed: int | Sequence[int] = 0,
+                 partners: PartnerConfig | None = None, partner_seed: int | Sequence[int] = 0,
+                 partner_policies: Mapping[str, Policy] | None = None,
                  _hc_pool_factory: Callable[..., Any] | None = None) -> None:
         """``throttle``: back-pressure predicate (e.g. the learner's segment backlog is above its high-water
         mark); while it returns True no new inference batch is launched - in-flight batches finish, frames keep
@@ -1455,6 +1463,16 @@ class Actor:
             self.random_ban_sampler = None
             self.random_ban_stats = None
             self._random_ban_rng = None
+        self.partners: Partners | None = None
+        if partners is not None and partners.on:
+            assert config.mode == "train" and isinstance(policy, TorchPolicy) and policy.mode == "sample", \
+                "partners / slips change the training behaviour of a sampling TorchPolicy"
+            assert tokenizer.config.cycle_ban and not tokenizer.config.public_history, \
+                "partners need tokenizer.cycle_ban (the seat mask's slot) without public_history (which reads it)"
+            assert taste is None and not (plans is not None and plans.on), "partners exclude taste and plans"
+            assert not (practice is not None and practice.enabled) and not (hard_case is not None and hard_case.on), \
+                "partners exclude practice and hard_case: their forked games have no seat players"
+            self.partners = Partners(partners, partner_seed, partner_policies)
         self.random_ban_input: bool = bool(
             getattr(getattr(getattr(policy, "net", None), "config", None), "random_ban_input", False)
         )
@@ -1972,6 +1990,12 @@ class Actor:
                 enc.history[i] = env.history.observe(frame)
             if env.cycle is not None:
                 env.cycle.observe(frame, samples[i], extra_bans=plan_bans)
+        movers: list[str | None] | None = None
+        if self.partners is not None:
+            movers = ["" if not env.seat_players else
+                      self.partners.restrict(env.seat_players, frame,
+                                             () if env.cycle is None else env.cycle.active_bans, samples[i].history)
+                      for i, (env, frame) in enumerate(zip(ready, frames))]
         t1 = time.perf_counter_ns()
         clock.add(_ENCODE, t1 - t0)
         facts = [frame_facts(f) for f in frames]
@@ -2011,9 +2035,49 @@ class Actor:
                 h = launch_enc(enc, lo, hi, n_act[lo:hi], **kw) if launch_enc is not None else \
                     policy.launch(samples[lo:hi], n_act[lo:hi], **kw)
                 groups.append((lo, hi, h))
+        partner_groups: list[list[tuple[list[int], Any, Any]]] | None = None
+        if movers is not None:
+            assert self.partners is not None
+            partner_groups = []
+            for lo, hi, _ in groups:
+                by: dict[str, list[int]] = {}
+                for i in range(lo, hi):
+                    if movers[i] in self.partners.policies:
+                        by.setdefault(cast(str, movers[i]), []).append(i)
+                partner_groups.append([(rows, self.partners.policies[name],
+                                        self.partners.policies[name].launch([samples[i] for i in rows], n_act[rows]))
+                                       for name, rows in by.items()])
         clock.add(_INFER, time.perf_counter_ns() - t2)
         # refresh() may adopt new weights before this batch is finished; its logits are the old ones
-        self.inflight.append(_Batch(ready, frames, facts, samples, groups, policy.version, enc, kind=kind, crit=crit))
+        self.inflight.append(_Batch(ready, frames, facts, samples, groups, policy.version, enc, kind=kind, crit=crit,
+                                    movers=movers, partner_groups=partner_groups))
+
+    def _partner_moves(self, b: _Batch, group: int, lo: int, hi: int, actions: np.ndarray, logp: np.ndarray,
+                       out: PolicyOut) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Teammates' moves and slips of one group (spire.partners): the actions taken, their log-probs under the
+        learner's behaviour policy, and which rows the learner did not choose."""
+        p = self.partners
+        assert p is not None and b.movers is not None and b.partner_groups is not None
+        assert out.logits is not None and out.logp_all is not None
+        actions, foreign = actions.copy(), np.zeros(hi - lo, bool)
+        for rows, pol, handle in b.partner_groups[group]:
+            actions[np.asarray(rows) - lo] = pol.finish(handle).actions
+        for r in range(hi - lo):
+            who = b.movers[lo + r]
+            if who == "":
+                fa = b.facts[lo + r]
+                foreign[r] = combat_steps(np.asarray([fa.kind]), np.asarray([fa.in_combat]))[0] and p.slips()
+                if foreign[r]:
+                    actions[r] = p.slip(out.logits[r])
+            else:
+                foreign[r] = True
+                if who is not None and who not in p.policies:
+                    actions[r] = p.choose(who, out.logits[r])
+            p.counts["learner_steps" if who == "" and not foreign[r] else
+                     "slips" if who == "" else "partner_steps"] += 1
+        rows_ = np.arange(hi - lo)
+        assert np.isfinite(out.logits[rows_, actions]).all(), "a partner chose an action the seat mask forbids"
+        return actions, np.where(foreign, out.logp_all[rows_, actions], logp).astype(np.float32), foreign
 
     def _finish(self, b: _Batch) -> None:
         """Wait for every remaining group of a launched batch, send the actions and record."""
@@ -2033,6 +2097,9 @@ class Actor:
         actions, logp, value = out.actions, out.logp, out.value
         if self.override is not None:
             actions = self._override(b, lo, hi, actions, out.logits)
+        foreign: np.ndarray | None = None  # rows the learner did not choose: recorded, never trained on as a policy step
+        if b.movers is not None:
+            actions, logp, foreign = self._partner_moves(b, b.finished - 1, lo, hi, actions, logp, out)
         ent = out.entropy if out.entropy is not None else np.zeros(hi - lo, np.float32)
         clock.add(_COLLATE, out.collate_ns)
         clock.add(_INFER, -out.collate_ns)  # _launch booked the whole launch (collate included)
@@ -2292,6 +2359,10 @@ class Actor:
                 cycle = envs[i].cycle
                 stored_facts = facts[i] if cycle is None else \
                     facts[i]._replace(n_actions=facts[i].n_actions - len(cycle.active_bans))
+                if foreign is not None and foreign[i - lo]:  # one legal action = no policy, entropy or advice term
+                    stored_facts = stored_facts._replace(n_actions=1)
+                    advice[k] = None
+                    judged[k] = NO_JUDGE if store.judged else None
                 add(envs[i].env_id, stored_facts, samples[i], a_list[k], lp[k], vl[k], version, advice[k], judged[k],
                     **extra[k])
         on_decision = self.on_decision
@@ -2529,6 +2600,7 @@ class Actor:
             env.plan_pivoted = env.plan_pivot_eval = False
             env.plan_pivot_floor = -1
             env.plan_pivot_target = 0
+            env.seat_players = () if self.partners is None else self.partners.begin(len(job.characters))
             env.random_ban_cards = frozenset()
             env.random_ban_vec = None
             if (self.random_ban_sampler is not None and self._random_ban_rng is not None
@@ -2641,6 +2713,8 @@ class Actor:
         if (self.random_ban_stats is not None and env.kid is None and not env.scout
                 and env.hc_source in ("", "normal")):
             self.random_ban_stats.record_episode_end(bool(env.random_ban_cards), result)
+        if self.partners is not None:
+            self.partners.end(env.seat_players, result)
         if self.taste is not None and env.kid is None and not env.scout:
             self.taste.end(env.env_id, result, rec.floor, rec.ascension, rec.bosses_won)
         if self.gym is not None and self.gym.explorer is not None and env.kid is None and env.scout:
@@ -4116,6 +4190,8 @@ class Actor:
             self._potion_explore_uses = 0
         if self.random_ban_stats is not None:
             rep["random_ban"] = self.random_ban_stats.take()
+        if self.partners is not None:
+            rep["partners"] = self.partners.take()
         if self._hc is not None:
             hc = self._hc
             rep["hard_case"] = hc.stats.take(
