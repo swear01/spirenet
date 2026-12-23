@@ -874,6 +874,8 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["model"]["override"]["crystal_mech"]
         if not getattr(cfg.model.override, "class_deck_mech", False) and "class_deck_mech" in d["model"]["override"]:
             del d["model"]["override"]["class_deck_mech"]
+    if cfg.rewards.turn_price == 0.0:  # a run without a turn price keeps its earlier config.json
+        del d["rewards"]["turn_price"]
     if not cfg.tokenizer.mask_dominated_potion_discard:
         del d["tokenizer"]["mask_dominated_potion_discard"]
     if not cfg.tokenizer.mask_reward_relic_before_card:

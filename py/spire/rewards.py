@@ -12,6 +12,7 @@ GLOBAL KIND            decision kind (stored per step, not used by the reward)
 GLOBAL TOTAL_FLOOR     floor progress; combat boundaries
 GLOBAL ROOM_TYPE       vocab ``enum:RoomType`` of the current room (kill inference, diagnostics)
 GLOBAL IN_COMBAT       combat membership of a decision
+GLOBAL COMBAT_ROUND    rounds started during a combat (turn price, off by default)
 GLOBAL ELITES_WON,     the host's counters of won Elite / Boss combats (errata-v1 section 5):
        BOSSES_WON      kill bonuses
 GLOBAL TERMINAL_REASON TERMINAL only: death vs decision cap / combat-turn cap / other truncation
@@ -22,7 +23,7 @@ HEADER N_ACTIONS       legal action count (stored per step for entropy normalisa
 Reward of the transition ``frame_t --action_t--> frame_{t+1}`` (``frame_{t+1}`` may be the
 TERMINAL frame), a single **team** scalar shared by all seats::
 
-    r_t = floor_t + elite_t + boss_t + terminal_t + hp_t
+    r_t = floor_t + elite_t + boss_t + terminal_t + hp_t + turn_t
 
 * ``floor``    ``+0.01 * max(0, TOTAL_FLOOR_{t+1} - TOTAL_FLOOR_t)``.
 * ``elite`` / ``boss``  ``+0.02`` / ``+0.1`` per Elite / Boss combat won at this transition, read
@@ -53,6 +54,11 @@ TERMINAL frame), a single **team** scalar shared by all seats::
   ``clip(hp, 0) / max_hp`` (dead seats count 0). ``gamma`` must be the per-decision discount
   of the advantage estimator; then the discounted sum of the shaping terms over an episode
   telescopes to ``-Phi(s_0)``, a constant, so it cannot change which policy is optimal.
+* ``turn``     ``-turn_price`` per combat round started after the first one of a fight (0 by default: the
+  original objective). One price per team round, whatever the number of seats. Unlike ``hp`` it is a real
+  cost and does change the optimal policy: with price ``p`` a further round is worth taking only if it adds
+  more than ``p`` to the rest of the return (win = +1). The price is also paid in lost games, so keep the
+  price of the rounds of a whole run well below the value of winning, or dying early becomes attractive.
 
 Auxiliary targets (model heads ``pwin_logit`` / ``floors_pred`` / ``hp_pred``):
 
@@ -65,6 +71,7 @@ Auxiliary targets (model heads ``pwin_logit`` / ``floors_pred`` / ``hp_pred``):
 """
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -109,6 +116,7 @@ class Facts(NamedTuple):
     elites_won: int = 0  # GLOBAL[ELITES_WON]
     bosses_won: int = 0  # GLOBAL[BOSSES_WON]
     terminal_reason: int = 0  # GLOBAL[TERMINAL_REASON] of a TERMINAL frame (0 for OBS frames)
+    combat_round: int = 0  # GLOBAL[COMBAT_ROUND]
 
     @property
     def terminal(self) -> bool:
@@ -123,7 +131,8 @@ class Facts(NamedTuple):
 _TRUNC = frozenset(int(r) for r in TRUNCATION_REASONS)
 _CAPS = frozenset((int(TerminalReason.DECISION_CAP), int(TerminalReason.COMBAT_TURN_CAP)))
 _LOSS = int(Result.LOSS)
-(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON) = range(len(Facts._fields))
+(_MSG, _RES, _KIND, _FLOOR, _ROOM, _IC, _HP, _NACT, _OVF, _ELITES, _BOSSES, _REASON,
+ _ROUND) = range(len(Facts._fields))
 _HP_COLS = [int(SeatCol.HP), int(SeatCol.MAX_HP)]
 
 
@@ -154,6 +163,7 @@ _SEATS_T, _SEAT_W = int(Table.SEATS), N_COLS[Table.SEATS]
 _S_HP, _S_MAX = int(SeatCol.HP), int(SeatCol.MAX_HP)
 _G_KIND, _G_FLOOR, _G_ROOM, _G_IC = int(G.KIND), int(G.TOTAL_FLOOR), int(G.ROOM_TYPE), int(G.IN_COMBAT)
 _G_ELITES, _G_BOSSES, _G_REASON = int(G.ELITES_WON), int(G.BOSSES_WON), int(G.TERMINAL_REASON)
+_G_ROUND = int(G.COMBAT_ROUND)
 _OBS, _TERMINAL, _F_OVF = int(MsgType.OBS), int(MsgType.TERMINAL), int(FrameFlag.OVERFLOW)
 _SEAT_ROWS = [struct.Struct(f"<{k * _SEAT_W}i") for k in range(MAX_ROWS[Table.SEATS] + 1)]
 
@@ -167,8 +177,8 @@ def _gather_struct(indices: Sequence[int]) -> tuple[struct.Struct, int]:
     return struct.Struct(fmt), GLOBAL_OFFSET + indices[0] * 4
 
 
-assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ELITES < _G_BOSSES < _G_REASON
-_FACT_G, _FACT_OFF = _gather_struct((_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ELITES, _G_BOSSES, _G_REASON))
+assert _G_KIND < _G_FLOOR < _G_ROOM < _G_IC < _G_ROUND < _G_ELITES < _G_BOSSES < _G_REASON
+_FACT_G, _FACT_OFF = _gather_struct((_G_KIND, _G_FLOOR, _G_ROOM, _G_IC, _G_ROUND, _G_ELITES, _G_BOSSES, _G_REASON))
 
 
 def frame_facts(frame: Frame) -> Facts:
@@ -176,7 +186,7 @@ def frame_facts(frame: Frame) -> Facts:
     msg = frame.msg_type
     if msg != _OBS and msg != _TERMINAL:
         raise ValueError(f"facts need an OBS or TERMINAL frame, got {frame!r}")
-    kind, floor, room, ic, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
+    kind, floor, room, ic, rnd, elites, bosses, reason = _FACT_G.unpack_from(frame.payload, _FACT_OFF)
     n = frame.rows[_SEATS_T]
     if n >= 0 and frame._tables is None:  # SEATS straight from the payload bytes
         v = _SEAT_ROWS[n].unpack_from(frame.payload, frame.offsets[_SEATS_T] * 4)
@@ -184,7 +194,7 @@ def frame_facts(frame: Frame) -> Facts:
     else:
         hp = team_hp_fraction(frame.table(Table.SEATS))
     return Facts(msg, frame.result, kind, floor, room, bool(ic), hp, frame.n_actions, bool(frame.flags & _F_OVF),
-                 elites, bosses, reason if msg == _TERMINAL else 0)
+                 elites, bosses, reason if msg == _TERMINAL else 0, rnd)
 
 
 @dataclass(frozen=True)
@@ -214,10 +224,13 @@ class RewardConfig:
     gamma: float = 0.9998  # must equal the advantage estimator's per-decision gamma
     kills: str = "counters"  # "counters": host GLOBAL[ELITES_WON / BOSSES_WON]; "rooms": inferred (old rule)
     caps_as_failure: bool = True  # policy-caused caps: death reward, zero terminal potential, no bootstrap
+    turn_price: float = 0.0  # cost of each combat round after a fight's first one, in units of the win reward
 
     def __post_init__(self) -> None:
         if self.kills not in ("counters", "rooms"):
             raise ValueError(f"RewardConfig.kills must be 'counters' or 'rooms', got {self.kills!r}")
+        if not (math.isfinite(self.turn_price) and self.turn_price >= 0.0):
+            raise ValueError(f"RewardConfig.turn_price must be finite and >= 0, got {self.turn_price!r}")
 
 
 class Outcome(IntEnum):
@@ -238,7 +251,7 @@ class Outcome(IntEnum):
         return self in (Outcome.ABORTED, Outcome.OVERFLOW)
 
 
-REWARD_COMPONENTS = ("floor", "elite", "boss", "terminal", "hp")
+REWARD_COMPONENTS = ("floor", "elite", "boss", "terminal", "hp", "turn")
 
 
 @dataclass
@@ -260,7 +273,7 @@ class EpisodeTargets:
     win: float | None = None  # WIN / LOSS episodes only
     floors_left: F32 | None = None  # WIN / LOSS episodes only
     n_combats: int = field(default=0)
-    # the five components in float64 (the critic's component rewards are summed from these: notes/critic/contract.md 4.1)
+    # the six components in float64 (the critic's component rewards are summed from these: notes/critic/contract.md 4.1)
     components64: dict[str, NDArray[np.float64]] = field(default_factory=dict)
 
 
@@ -321,6 +334,8 @@ def episode_targets(facts: Sequence[Facts], rooms: RoomIds, cfg: RewardConfig = 
         "boss": cfg.boss * boss_k,
         "terminal": np.zeros(n - 1),
         "hp": cfg.gamma * phi[1:] - phi[:-1],
+        # rounds started within one fight; round numbers restart at the next fight, which `continues` excludes
+        "turn": -cfg.turn_price * np.where(continues, np.maximum(F[1:, _ROUND] - F[:-1, _ROUND], 0.0), 0.0),
     }
     if finished:
         comp["terminal"][-1] = cfg.win if outcome == Outcome.WIN else cfg.death

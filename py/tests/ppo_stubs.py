@@ -33,11 +33,12 @@ from spire.vocab import Vocab
 
 def obs_frame(kind: int, floor: int, room: int, in_combat: bool, hp: Sequence[int], max_hp: Sequence[int] | None = None,
               *, n_actions: int = 2, context: int = 0, overflow: bool = False, elites: int = 0,
-              bosses: int = 0) -> Frame:
+              bosses: int = 0, round: int = 0) -> Frame:
     """``elites`` / ``bosses``: the host's win counters GLOBAL[ELITES_WON / BOSSES_WON] (errata-v1 section 5)."""
     b = FrameBuilder(MsgType.OBS)
     _common(b, kind, floor, room, in_combat, hp, max_hp, elites, bosses)
     b.glob[G.CUR_COL] = context
+    b.glob[G.COMBAT_ROUND] = round
     for i in range(n_actions):
         b.add(Table.OPTIONS, kind=OptionKind.EVENT_OPTION, seat=0, pos=i)
         b.add(Table.ACTIONS, verb=Verb.CHOOSE_OPTION, seat=0, src_table=Table.OPTIONS, src_row=i)

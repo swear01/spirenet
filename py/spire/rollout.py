@@ -186,13 +186,13 @@ class Segment:
 
 def reward_groups(t: EpisodeTargets) -> F64:
     """(transitions, 3) float64 component rewards (R_WIN, R_PROG, R_SURV) of ``t`` (notes/critic/contract.md 4.1):
-    R_WIN = terminal if WIN, R_PROG = floor + elite + boss, R_SURV = hp + (terminal if LOSS). ``terminal`` is non-zero
+    R_WIN = terminal if WIN, R_PROG = floor + elite + boss, R_SURV = hp + turn + (terminal if LOSS). ``terminal`` is non-zero
     on at most one step with one outcome, so the three sum to ``rewards`` exactly in real numbers."""
     c = t.components64
     term = c["terminal"]
     zero = np.zeros_like(term)
     win = term if t.outcome == Outcome.WIN else zero
-    surv = c["hp"] + (term if t.outcome == Outcome.LOSS else zero)
+    surv = c["hp"] + c["turn"] + (term if t.outcome == Outcome.LOSS else zero)
     return np.stack([win, c["floor"] + c["elite"] + c["boss"], surv], 1)
 
 
