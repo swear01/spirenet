@@ -30,3 +30,10 @@ py/spire/_pipemux*.pyd
 bin/
 obj/
 *.stackdump
+
+# recorded games: other players are in them (never commit)
+*.mcr
+*.run
+*.save
+/recordings/
+/data/
