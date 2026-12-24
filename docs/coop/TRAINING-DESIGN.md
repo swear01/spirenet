@@ -70,7 +70,7 @@ SpireNet 的 kickstart（已有）就是這一項：老師換成真人模型，`
 
 主機目前只提供 TEAM 視角：四個人的手牌、牌堆全部看得到。單一座位的視角**沒有做完**，開了會被拒絕（`SCHEMA-ERRATA-H5.md` H5-1）。編碼器裡已有部分隱藏邏輯，所以是補完，不是重寫。
 
-每局抽一種溝通程度，並告訴模型：
+原本的構想是每局抽一種溝通程度並告訴模型。目前只用「語音」這一種：
 
 | 程度 | 看得到隊友的 | 對應 |
 |---|---|---|
@@ -78,7 +78,7 @@ SpireNet 的 kickstart（已有）就是這一項：老師換成真人模型，`
 | 部分 | 再加上隨機幾張手牌 | 偶爾講一句 |
 | 語音 | 全部手牌 | 和朋友開語音 |
 
-- 攻略說隊友的牌組和遺物隨時能點開看；**原版看不到手牌內容**，只看得到張數、能量和對方正在懸停的那張牌（[Mobalytics](https://mobalytics.gg/slay-the-spire-2/guides/co-op-multiplayer)、[STS2 Wiki](https://sts2wiki.org/guides/co-op-multiplayer)、[Steam 討論](https://steamcommunity.com/app/2868840/discussions/0/798966745989865375/)；[sts2builds](https://www.sts2builds.com/en/co-op) 說法相反），裝 BetterSpire2 之類的模組才看得到。所以預設是「不溝通」。
+- 攻略說隊友的牌組和遺物隨時能點開看；**原版看不到手牌內容**，只看得到張數、能量和對方正在懸停的那張牌（[Mobalytics](https://mobalytics.gg/slay-the-spire-2/guides/co-op-multiplayer)、[STS2 Wiki](https://sts2wiki.org/guides/co-op-multiplayer)、[Steam 討論](https://steamcommunity.com/app/2868840/discussions/0/798966745989865375/)；[sts2builds](https://www.sts2builds.com/en/co-op) 說法相反），裝 BetterSpire2 之類的模組才看得到。使用者有裝這類模組，所以**決定保留全部手牌可見**（下表的「語音」那一列），不做遮蔽；不溝通和部分兩種只在以後要給沒裝模組的人用時才需要。
 - 出牌的網路只能看這些。價值網路訓練時可以看全部，因為實際給建議時用不到它，這樣學得更快。
 - 隊友的**意圖**永遠看不到，只能從已經出的牌推測。
 
